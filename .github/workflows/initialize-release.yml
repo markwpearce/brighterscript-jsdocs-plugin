@@ -1,0 +1,142 @@
+# Starts a release the same way RokuCommunity projects (brighterscript, bslint, ...) do: creates a
+# `release/<version>` branch with the version bump, dependency upgrade and CHANGELOG entry, a draft GitHub
+# release, and a pull request back into the source branch. Merging that PR publishes (see publish-release.yml);
+# closing it without merging cancels the release.
+#
+# rokucommunity/workflows can't be reused directly because it hardcodes the `rokucommunity` org, so this is a
+# self-contained equivalent.
+name: Initialize Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        type: string
+        description: "Create release from this branch:"
+        default: "master"
+        required: true
+      releaseType:
+        type: choice
+        description: "Release type:"
+        required: true
+        default: "patch"
+        options:
+          - major
+          - minor
+          - patch
+          - prerelease
+      customVersion:
+        type: string
+        description: "Version override: (ignore release type)"
+        default: ""
+        required: false
+      installDependencies:
+        type: boolean
+        description: "Install latest brighterscript (lockstep with its alpha number when possible)"
+        required: true
+        default: true
+
+concurrency:
+  group: initialize-release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  initialize-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      # A PAT (or app token) in RELEASE_TOKEN lets the release PR trigger the normal PR checks; PRs opened with the
+      # default GITHUB_TOKEN don't trigger other workflows.
+      GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+      BRANCH: ${{ inputs.branch }}
+      RELEASE_TYPE: ${{ inputs.releaseType }}
+      CUSTOM_VERSION: ${{ inputs.customVersion }}
+      INSTALL_DEPENDENCIES: ${{ inputs.installDependencies }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.2"
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - run: npm ci
+
+      - name: Upgrade dependencies
+        if: inputs.installDependencies
+        run: node scripts/release.mjs update-dependencies
+
+      - name: Bump version
+        id: version
+        run: |
+          if [ -n "$CUSTOM_VERSION" ]; then
+            npm version "${CUSTOM_VERSION#v}" --no-git-tag-version --ignore-scripts
+          elif [ "$RELEASE_TYPE" = "prerelease" ]; then
+            npm version prerelease --preid=alpha --no-git-tag-version --ignore-scripts
+          else
+            npm version "$RELEASE_TYPE" --no-git-tag-version --ignore-scripts
+          fi
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$VERSION from $BRANCH"
+
+      - name: Check the release doesn't already exist
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then echo "::error::Tag v$VERSION already exists"; exit 1; fi
+          if git ls-remote --exit-code --heads origin "release/$VERSION" >/dev/null; then echo "::error::Branch release/$VERSION already exists"; exit 1; fi
+          if gh release view "v$VERSION" >/dev/null 2>&1; then echo "::error::GitHub release v$VERSION already exists"; exit 1; fi
+
+      - name: Update CHANGELOG
+        run: node scripts/release.mjs changelog "${{ steps.version.outputs.version }}"
+
+      - name: Build, lint, test
+        run: |
+          npm run build
+          npm run lint
+          npm test
+          npm run testdocs
+
+      - name: Push release branch
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git checkout -b "release/$VERSION"
+          git add package.json package-lock.json CHANGELOG.md
+          git commit -m "$VERSION"
+          git push origin "release/$VERSION"
+
+      - name: Create draft GitHub release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          node scripts/release.mjs notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+          PRERELEASE=$(node -p "/-/.test('$VERSION') ? '--prerelease' : ''")
+          gh release create "v$VERSION" --draft $PRERELEASE \
+            --title "v$VERSION" \
+            --target "release/$VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md"
+
+      - name: Open release pull request
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cat > "$RUNNER_TEMP/body.md" <<EOF
+          Release \`v$VERSION\` from \`$BRANCH\`.
+
+          - Review and edit [CHANGELOG.md](${{ github.server_url }}/${{ github.repository }}/edit/release/$VERSION/CHANGELOG.md) on this branch if needed.
+          - **Merge** this PR to publish \`v$VERSION\` to npm (\`$( [[ "$VERSION" == *-* ]] && echo next || echo latest )\` dist-tag) and publish the draft GitHub release.
+          - **Close** it without merging to cancel the release (the draft release and this branch are deleted).
+          EOF
+          gh pr create --base "$BRANCH" --head "release/$VERSION" --title "$VERSION" --body-file "$RUNNER_TEMP/body.md"
