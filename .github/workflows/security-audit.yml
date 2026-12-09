@@ -1,0 +1,34 @@
+# Same shape as the RokuCommunity projects' security-audit.yml; the RokuCommunity release tracker shows this
+# workflow's status on the release-line branch as the project's CI badge.
+name: Security Audit
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - v1
+  pull_request:
+  schedule:
+    #nightly at 1:17am Eastern (DST-aware). Off the top of the hour because GitHub delays those schedules the most
+    - cron: '17 1 * * *'
+      timezone: 'America/New_York'
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.2"
+      - run: npm ci
+      - run: npm run audit
+
+  security-audit-required:
+    needs: audit
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')
+        run: if [ "${{ needs.audit.result }}" = "failure" ]; then exit 1; fi
