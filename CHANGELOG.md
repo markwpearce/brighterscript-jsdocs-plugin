@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-alpha.59] - 2026-12-09
+
 ### Changed
 
 - Releases are now made with GitHub Actions workflows that follow the RokuCommunity release process (an Initialize Release workflow opens a `release/<version>` PR; merging it publishes to npm), replacing `release-it` ([#22](https://github.com/markwpearce/brighterscript-jsdocs-plugin/issues/22))
