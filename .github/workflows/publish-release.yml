@@ -1,0 +1,118 @@
+# Finishes (or cancels) a release started by initialize-release.yml.
+#
+# - release/<version> PR merged: build and pack the merge commit, publish it to npm (`next` dist-tag for
+#   prereleases, `latest` otherwise), tag it, attach the .tgz to the GitHub release and publish that release.
+# - release/<version> PR closed without merging: delete the draft GitHub release and the release branch.
+#
+# npm auth uses trusted publishing (OIDC): on npmjs.com, add a trusted publisher for this repository with the
+# workflow filename `publish-release.yml`. An `NPM_TOKEN` secret works as a fallback.
+name: Publish Release
+
+on:
+  pull_request:
+    types:
+      - closed
+  workflow_dispatch:
+    inputs:
+      ref:
+        type: string
+        description: "Re-run publishing for this commit, branch or tag (i.e. a release PR's merge commit)"
+        required: true
+
+jobs:
+  publish-release:
+    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged == true && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-release-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha || inputs.ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.2"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Update npm to support trusted publishing
+        run: npm install -g npm@11.5.1
+
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" == *-* ]]; then echo "dist-tag=next" >> "$GITHUB_OUTPUT"; else echo "dist-tag=latest" >> "$GITHUB_OUTPUT"; fi
+
+      - run: npm ci
+
+      # `npm pack` runs the prepack script: build, lint, test, and copy the plugin file into the package root
+      - name: Pack
+        id: pack
+        run: |
+          npm pack
+          echo "file=$(ls *.tgz)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          if npm view "$NAME@$VERSION" version >/dev/null 2>&1; then
+            echo "$NAME@$VERSION is already on npm, skipping publish"
+          else
+            npm publish "${{ steps.pack.outputs.file }}" --tag "${{ steps.version.outputs.dist-tag }}" --access public
+          fi
+
+      - name: Tag and publish GitHub release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          SHA=$(git rev-parse HEAD)
+          if ! git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            gh api "repos/${{ github.repository }}/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$SHA"
+          fi
+          node scripts/release.mjs notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+          if ! gh release view "v$VERSION" >/dev/null 2>&1; then
+            gh release create "v$VERSION" --draft --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md" $( [[ "$VERSION" == *-* ]] && echo --prerelease )
+          fi
+          gh release upload "v$VERSION" "${{ steps.pack.outputs.file }}" --clobber
+          gh release edit "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md" --tag "v$VERSION" --draft=false \
+            $( [[ "$VERSION" == *-* ]] && echo "--prerelease --latest=false" || echo "--latest" )
+
+      - name: Comment on the release PR
+        if: github.event_name == 'pull_request'
+        run: |
+          gh pr comment "${{ github.event.pull_request.number }}" --body \
+            "Published [v${{ steps.version.outputs.version }}](${{ github.server_url }}/${{ github.repository }}/releases/tag/v${{ steps.version.outputs.version }}) to npm under the \`${{ steps.version.outputs.dist-tag }}\` dist-tag."
+
+      - name: Delete release branch
+        if: github.event_name == 'pull_request'
+        run: gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/${{ github.head_ref }}" || true
+
+  close-release:
+    if: github.event_name == 'pull_request' && github.event.pull_request.merged == false && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Delete draft release and release branch
+        run: |
+          VERSION="${GITHUB_HEAD_REF#release/}"
+          if [ "$(gh release view "v$VERSION" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then
+            gh release delete "v$VERSION" --yes
+          fi
+          gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$GITHUB_HEAD_REF" || true

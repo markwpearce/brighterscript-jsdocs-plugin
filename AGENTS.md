@@ -21,17 +21,27 @@ npm run testdocs     # scripts/test.sh - runs the plugin against examples/ and d
 npm run docs        # builds + generates ./docs from examples/ (uses jsdoc.json + docdash)
 ```
 
-`npm run preversion` (build + lint + test) is what CI and `npm version`/release-it run — keep all
+`npm run preversion` (build + lint + test) is what CI and `npm pack` (via `prepack`) run — keep all
 three green before proposing a change is done.
 
 ## Releasing
 
-- `npm run release` — normal stable release (from `master`), publishes to npm under the `latest`
-  dist-tag.
-- `npm run release:alpha` — prerelease from the `v1` branch (while BrighterScript v1 is in alpha).
-  Bumps to a `-alpha.N` version and publishes to npm under the `next` dist-tag, so `npm install
-  brighterscript-jsdocs-plugin` still resolves to the stable v0 line; users must explicitly opt in
-  with `npm install brighterscript-jsdocs-plugin@next`.
+Releases go through GitHub Actions, following the same flow as RokuCommunity projects (brighterscript,
+bslint) so the RokuCommunity release tracker can follow them. Don't publish from a local machine.
+
+1. Run the **Initialize Release** workflow (`.github/workflows/initialize-release.yml`) with the branch
+   (`v1` for alphas, `master` for the stable line) and a release type. It upgrades `brighterscript`
+   (lockstep: if both are on `alpha.N` and brighterscript `alpha.N+1` exists, it installs exactly that),
+   bumps the version, moves the CHANGELOG `[Unreleased]` section to the new version, and opens a
+   `release/<version>` PR plus a draft GitHub release.
+2. Edit `CHANGELOG.md` on the release branch if needed.
+3. Merge the PR: `publish-release.yml` packs the merge commit, publishes to npm (`next` dist-tag for
+   prereleases, so `npm install brighterscript-jsdocs-plugin` still resolves to the stable line;
+   `latest` otherwise), tags it, and publishes the GitHub release with the `.tgz` attached. Closing the
+   PR without merging deletes the draft release and branch.
+
+Helpers for these workflows live in `scripts/release.mjs` (Node built-ins only). Keep the version in
+lockstep with brighterscript's alpha number on `v1`; the release tracker assumes it.
 
 ## Code layout
 
